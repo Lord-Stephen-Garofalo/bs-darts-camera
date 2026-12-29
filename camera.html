@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>BS Darts — Form Camera</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0A0C0A; color: #F4F8F6; padding: 20px; max-width: 720px; margin: 0 auto; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    button, select, input { padding: 10px 14px; border-radius: 10px; border: 1px solid #2DE2C4; background: #1C2420; color: #F4F8F6; font-weight: 600; }
+    button:disabled { opacity: 0.45; }
+    .stage { position: relative; width: 100%; background: #000; border-radius: 14px; overflow: hidden; }
+    video, canvas { width: 100%; display: block; }
+    canvas { position: absolute; inset: 0; height: 100%; }
+    .stats { display: flex; gap: 18px; margin-top: 12px; font-size: 1.05rem; }
+    #status { color: #A3B5AC; margin-bottom: 10px; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <h2>Form Camera (Pose Tracking)</h2>
+  <p id="status">Ready. Tap Start Camera to grant browser permission.</p>
+
+  <div class="row">
+    <select id="player">
+      <option value="Steve">Steve</option>
+      <option value="Beth">Beth</option>
+    </select>
+    <select id="side">
+      <option value="right">Right-handed</option>
+      <option value="left">Left-handed</option>
+    </select>
+    <button id="start-btn" type="button">Start Camera</button>
+    <button id="stop-btn" type="button" disabled>Stop</button>
+    <button id="mark-btn" type="button" disabled>Log Release</button>
+    <button id="save-btn" type="button" disabled>Save Session</button>
+  </div>
+
+  <div class="stage">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <div class="stats">
+    <div>Elbow: <strong id="elbow-val">--°</strong></div>
+    <div>Min Drawback: <strong id="min-val">--°</strong></div>
+    <div>Throws: <strong id="count-val">0</strong></div>
+  </div>
+
+  <script type="module">
+    import { PoseLandmarker, FilesetResolver, DrawingUtils } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs";
+
+    const API_URL = "YOUR_APPS_SCRIPT_EXEC_URL";
+    const API_TOKEN = "YOUR_TOKEN_HERE";
+
+    let landmarker = null, stream = null, rafId = null, lastAngle = null, minAngle = 180, throwsLog = [];
+
+    const calcAngle = (a, b, c) => {
+      const rad = Math.atan2(c.y - b.y, c.x - b.x) - Math.atan2(a.y - b.y, a.x - b.x);
+      let deg = Math.abs((rad * 180) / Math.PI);
+      return deg > 180 ? 360 - deg : deg;
+    };
+
+    const setStatus = (msg) => { document.getElementById("status").textContent = msg; };
+
+    document.getElementById("start-btn").onclick = async () => {
+      const video = document.getElementById("video");
+      const canvas = document.getElementById("canvas");
+      const ctx = canvas.getContext("2d");
+      try {
+        setStatus("Loading MediaPipe Pose model...");
+        if (!landmarker) {
+          const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm");
+          landmarker = await PoseLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+              delegate: "GPU"
+            },
+            runningMode: "VIDEO",
+            numPoses: 1
+          });
+        }
+        setStatus("Requesting camera permission...");
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: 640, height: 480 }, audio: false });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        }
+        video.srcObject = stream;
+        await video.play();
+
+        document.getElementById("start-btn").disabled = true;
+        document.getElementById("stop-btn").disabled = false;
+        document.getElementById("mark-btn").disabled = false;
+        setStatus("Camera live.");
+
+        const drawer = new DrawingUtils(ctx);
+        const loop = () => {
+          if (!stream) return;
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          const res = landmarker.detectForVideo(video, performance.now());
+          if (res.landmarks?.[0]) {
+            const lm = res.landmarks[0];
+            drawer.drawConnectors(lm, PoseLandmarker.POSE_CONNECTIONS, { color: "#C8FF4D", lineWidth: 2 });
+            drawer.drawLandmarks(lm, { color: "#2DE2C4", radius: 3 });
+            const isRight = document.getElementById("side").value === "right";
+            const [s, e, w] = isRight ? [lm[12], lm[14], lm[16]] : [lm[11], lm[13], lm[15]];
+            if (s && e && w) {
+              lastAngle = calcAngle(s, e, w);
+              if (lastAngle < minAngle) minAngle = lastAngle;
+              document.getElementById("elbow-val").textContent = `${Math.round(lastAngle)}°`; document.getElementById("min-val").textContent = `${Math.round(minAngle)}°`;
+            }
+          }
+          rafId = requestAnimationFrame(loop);
+        };
+        rafId = requestAnimationFrame(loop);
+      } catch (err) {
+        setStatus("Camera error: " + (err?.message || err));
+        document.getElementById("start-btn").disabled = false;
+      }
+    };
+
+    document.getElementById("mark-btn").onclick = () => {
+      if (lastAngle === null) return;
+      throwsLog.push({ minElbow: Math.round(minAngle), releaseAngle: Math.round(lastAngle) });
+      minAngle = 180;
+      document.getElementById("count-val").textContent = throwsLog.length;
+      document.getElementById("save-btn").disabled = false;
+    };
+
+    document.getElementById("stop-btn").onclick = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      stream?.getTracks().forEach(t => t.stop());
+      stream = null;
+      document.getElementById("start-btn").disabled = false;
+      document.getElementById("stop-btn").disabled = true;
+      document.getElementById("mark-btn").disabled = true;
+      setStatus("Camera stopped.");
+    };
+
+    document.getElementById("save-btn").onclick = async () => {
+      if (!throwsLog.length) return;
+      const avgMinElbow = Math.round(throwsLog.reduce((s, t) => s + t.minElbow, 0) / throwsLog.length);
+      const avgReleaseAngle = Math.round(throwsLog.reduce((s, t) => s + t.releaseAngle, 0) / throwsLog.length);
+      const payload = {
+        token: API_TOKEN,
+        date: new Date().toISOString().slice(0, 10),
+        player: document.getElementById("player").value,
+        side: document.getElementById("side").value,
+        throws: throwsLog.length,
+        avgMinElbow,
+        avgReleaseAngle
+      };
+      setStatus("Saving to Google Sheet...");
+      await fetch(API_URL, {
+        method: "POST",
+        mode: "no-cors",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(payload)
+      });
+      throwsLog = [];
+      minAngle = 180;
+      document.getElementById("count-val").textContent = "0";
+      document.getElementById("save-btn").disabled = true;
+      setStatus("Session sent to FormLogs.");
+    };
+  </script>
+</body>
+</html>
